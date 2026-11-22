@@ -3,6 +3,7 @@ package clash
 import (
 	"bytes"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -698,25 +699,68 @@ func TestMakeURLTestGroupDetectsDeadNodesPromptly(t *testing.T) {
 	}
 }
 
-func TestSelectProxiesPutsClaudeGroupsFirstForClaude(t *testing.T) {
-	groups := []string{"all", "all-us", "all-claude", "all-chatbot", "paoluz", "paoluz-claude", "zzy-claude"}
-	original := slices.Clone(groups)
+// claude.ai's front page answers every non-browser client with a 403
+// challenge, so a probe there with expected-status 200 marks every node dead.
+// The claude probe must target a path that returns 200 to any client.
+func TestClaudeHealthCheckAvoidsChallengedFrontPage(t *testing.T) {
+	u, err := url.Parse(claudeHealthCheckURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Host != "claude.ai" || u.Path == "" || u.Path == "/" {
+		t.Fatalf("claude probe %q must be a non-root claude.ai path", claudeHealthCheckURL)
+	}
+	if g := makeURLTestGroup("paoluz-claude", []string{"n1"}); g["url"] != claudeHealthCheckURL {
+		t.Fatalf("claude url-test probes %v, want %v", g["url"], claudeHealthCheckURL)
+	}
+}
 
-	got := selectProxies("CLAUDE", groups)
-	want := []string{"all-claude", "paoluz-claude", "zzy-claude", "PROXY", "all", "all-us", "all-chatbot", "paoluz", "DIRECT"}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("selectProxies(CLAUDE) = %v, want %v", got, want)
+func TestBuildProxyGroupsMakesClaudeAFlatFallback(t *testing.T) {
+	c := &Config{Organizer: []string{"us", "claude"}}
+	airports := map[string]*Airport{
+		"one": {Proxies: proxyDictList(t, "美国D1", "US-Fixed-01", "香港GIA1")},
+		"two": {Proxies: proxyDictList(t, "美国GIA1 [2.5]", "Claude Only SG")},
 	}
-	if !reflect.DeepEqual(groups, original) {
-		t.Fatalf("selectProxies mutated its input: %v", groups)
-	}
+	groups := c.buildProxyGroups(airports, collectAllProxies(airports), []string{"PROXY", "CLAUDE"})
 
-	// Without the claude organizer there is nothing to prefer: PROXY stays first.
-	if got := selectProxies("CLAUDE", []string{"all", "paoluz"}); !reflect.DeepEqual(got, []string{"PROXY", "all", "paoluz", "DIRECT"}) {
-		t.Fatalf("selectProxies(CLAUDE) without claude groups = %v", got)
+	var claude YamlStrDict
+	for _, g := range groups {
+		if g["name"] == "CLAUDE" {
+			claude = g
+		}
 	}
-	// Other custom chains keep PROXY as their default.
-	if got := selectProxies("CHATBOT", groups); got[0] != "PROXY" {
-		t.Fatalf("selectProxies(CHATBOT)[0] = %v, want PROXY", got[0])
+	if claude == nil {
+		t.Fatal("no CLAUDE group")
 	}
+	if claude["type"] != "fallback" || claude["expected-status"] != "200" || claude["url"] != claudeHealthCheckURL {
+		t.Fatalf("CLAUDE = %v, want a fallback probing %s for 200", claude, claudeHealthCheckURL)
+	}
+	// Concrete nodes only, premium lines first, then by name; HK stays out.
+	want := []string{"美国GIA1 [2.5]", "Claude Only SG", "US-Fixed-01", "美国D1"}
+	if got := claude["proxies"]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("CLAUDE proxies = %v, want %v", got, want)
+	}
+}
+
+func TestBuildProxyGroupsKeepsClaudeSelectWithoutClaudeOrganizer(t *testing.T) {
+	c := &Config{Organizer: []string{"us"}}
+	airports := map[string]*Airport{"one": {Proxies: proxyDictList(t, "美国D1")}}
+	for _, g := range c.buildProxyGroups(airports, collectAllProxies(airports), []string{"PROXY", "CLAUDE"}) {
+		if g["name"] == "CLAUDE" {
+			if g["type"] != "select" || g["proxies"].([]string)[0] != "PROXY" {
+				t.Fatalf("CLAUDE without claude organizer = %v, want select defaulting to PROXY", g)
+			}
+			return
+		}
+	}
+	t.Fatal("no CLAUDE group")
+}
+
+func proxyDictList(t *testing.T, names ...string) DictList {
+	t.Helper()
+	dicts := make([]YamlStrDict, 0, len(names))
+	for _, n := range names {
+		dicts = append(dicts, YamlStrDict{"name": n})
+	}
+	return makeDictList(dicts...)
 }

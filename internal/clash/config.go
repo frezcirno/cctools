@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"net/url"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -615,7 +616,12 @@ func (c *Config) buildProxyGroups(airports map[string]*Airport, allProxies DictL
 	// is whatever extra chains the request asked for. selectProxies decides
 	// each one's default (and whether DIRECT is offered at all).
 	instanceSelectGroups := []YamlStrDict{}
+	claudeNodes := c.claudeFallbackNodes(allProxies)
 	for _, _select := range append(allSelects, c.TopSelect...) {
+		if _select == claudeSelect && len(claudeNodes) > 0 {
+			instanceSelectGroups = append(instanceSelectGroups, makeFallbackGroup(_select, claudeNodes))
+			continue
+		}
 		instanceSelectGroups = append(instanceSelectGroups, YamlStrDict{
 			"name":    _select,
 			"type":    "select",
@@ -664,13 +670,22 @@ const (
 // is a handful of nodes at a 600s interval, probed only while CLAUDE routes
 // through it. 600s rather than the old 1800s because CLAUDE/CHATBOT are the
 // chains where a dead pick was most visible, for half an hour at a time.
+//
+// claude.ai is the exception to "probe the front page": its root answers every
+// non-browser client with a 403 Cloudflare challenge, from US exits as much as
+// blocked ones, so pinning 200 there marked every node dead and the url-test
+// silently degraded into "stick with whatever was picked first". No claude.ai
+// URL distinguishes a blocked region by status (the region block happens in
+// the app), so the probe can only prove "reaches claude.ai through
+// Cloudflare"; region is the claude organizer's job (US-only). robots.txt is
+// 200 for any client and under 1 KB.
 var healthCheckOverrides = []struct {
 	suffix         string
 	url            string
 	interval       int
 	expectedStatus string
 }{
-	{"-claude", "https://claude.ai", 600, "200"},
+	{"-claude", claudeHealthCheckURL, 600, "200"},
 	{"-chatbot", "https://chatgpt.com", 600, "200"},
 	{"-tw", "https://ani.gamer.com.tw", 600, "200"},
 }
@@ -707,6 +722,68 @@ func makeURLTestGroup(name string, proxies []string) YamlStrDict {
 	return group
 }
 
+const (
+	claudeSelect         = "CLAUDE"
+	claudeHealthCheckURL = "https://claude.ai/robots.txt"
+	// claudeFallbackTimeout is the probe timeout, in ms, past which a CLAUDE
+	// node counts as dead. Healthy US exits answer in 0.6–1.2s; one that needs
+	// 3s per round trip makes claude.ai unusable even though it "works", so it
+	// should lose its place to the next node rather than be kept.
+	claudeFallbackTimeout = 3000
+	// claudeFallbackInterval is shorter than the url-test interval because a
+	// fallback only moves on a failed probe (or max-failed-times dial errors),
+	// so the probe is the only thing that notices a silently hanging node.
+	claudeFallbackInterval = 180
+)
+
+// claudePremiumLine matches node names airports use for dedicated or premium
+// routes (CN2 GIA, IEPL/IPLC private lines). These are consistently the most
+// stable exits, so the CLAUDE fallback tries them first. Unanchored because
+// airports write them glued to digits and CJK ("美国GIA1", "IEPL专线").
+var claudePremiumLine = regexp.MustCompile(`(?i)(gia|iepl|iplc|专线|cn2)`)
+
+// claudeFallbackNodes returns the claude-organizer nodes across every airport,
+// premium lines first and then by name, or nil when the request did not ask
+// for the claude organizer (CLAUDE then stays a plain select over PROXY).
+func (c *Config) claudeFallbackNodes(allProxies DictList) []string {
+	if !slices.Contains(c.Organizer, "claude") {
+		return nil
+	}
+	nodes := slices.Clone(OrganizeNodes(allProxies, DefaultNodeOrganizers)["claude"])
+	sort.SliceStable(nodes, func(i, j int) bool {
+		pi, pj := claudePremiumLine.MatchString(nodes[i]), claudePremiumLine.MatchString(nodes[j])
+		if pi != pj {
+			return pi
+		}
+		return nodes[i] < nodes[j]
+	})
+	return nodes
+}
+
+// makeFallbackGroup builds CLAUDE as one flat fallback over concrete nodes.
+//
+// It used to be a select over per-airport "*-claude" url-tests. That nesting
+// had two problems: every layer chose independently, so the dashboard's "now"
+// and the exit actually used could disagree, and a url-test re-ranks on every
+// probe, so claude.ai saw its exit IP change whenever two nodes' single-sample
+// latencies crossed. A fallback keeps the first node that passes the probe and
+// only moves when it fails — one stable exit, which is what a logged-in
+// claude.ai session wants. A node can still be pinned by hand through the
+// controller (mihomo honours manual selection on fallback groups).
+func makeFallbackGroup(name string, proxies []string) YamlStrDict {
+	return YamlStrDict{
+		"name":             name,
+		"type":             "fallback",
+		"proxies":          proxies,
+		"url":              claudeHealthCheckURL,
+		"expected-status":  "200",
+		"interval":         claudeFallbackInterval,
+		"timeout":          claudeFallbackTimeout,
+		"lazy":             urlTestLazy,
+		"max-failed-times": urlTestMaxFailedTimes,
+	}
+}
+
 func (c *Config) buildOrganizerGroups(prefix string, proxies DictList) []YamlStrDict {
 	groups := []YamlStrDict{}
 	classified := OrganizeNodes(proxies, DefaultNodeOrganizers)
@@ -723,28 +800,7 @@ func (c *Config) buildOrganizerGroups(prefix string, proxies DictList) []YamlStr
 	return groups
 }
 
-// preferredGroupSuffix names selects whose default should be the organizer
-// groups built for them rather than PROXY. A select's default is its first
-// member, so CLAUDE lists every "*-claude" group (nodes probed against
-// claude.ai) ahead of PROXY, whose pick only has to reach generate_204.
-var preferredGroupSuffix = map[string]string{
-	"CLAUDE": "-claude",
-}
-
 func selectProxies(_select string, groupKeys []string) []string {
-	if suffix, ok := preferredGroupSuffix[_select]; ok {
-		preferred, rest := []string{}, []string{}
-		for _, key := range groupKeys {
-			if strings.HasSuffix(strings.ToLower(key), suffix) {
-				preferred = append(preferred, key)
-			} else {
-				rest = append(rest, key)
-			}
-		}
-		proxies := append(preferred, "PROXY")
-		proxies = append(proxies, rest...)
-		return append(proxies, "DIRECT")
-	}
 	switch _select {
 	case "PROXY":
 		return append(groupKeys, "DIRECT")
