@@ -756,6 +756,63 @@ func TestBuildProxyGroupsKeepsClaudeSelectWithoutClaudeOrganizer(t *testing.T) {
 	t.Fatal("no CLAUDE group")
 }
 
+// chatgpt.com's front page returns 200 even to HK/RU exits, so probing the root
+// fails to filter geo-blocked nodes. Keep the chatbot probe off the front page.
+func TestChatbotHealthCheckAvoidsGeoBlindFrontPage(t *testing.T) {
+	u, err := url.Parse(chatbotHealthCheckURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Host == "chatgpt.com" && (u.Path == "" || u.Path == "/") {
+		t.Fatalf("chatbot probe %q must not be the geo-blind chatgpt.com root", chatbotHealthCheckURL)
+	}
+	if g := makeURLTestGroup("paoluz-chatbot", []string{"n1"}); g["url"] != chatbotHealthCheckURL {
+		t.Fatalf("chatbot url-test probes %v, want %v", g["url"], chatbotHealthCheckURL)
+	}
+}
+
+func TestBuildProxyGroupsMakesChatbotAFlatFallback(t *testing.T) {
+	c := &Config{Organizer: []string{"us", "chatbot"}}
+	airports := map[string]*Airport{
+		"one": {Proxies: proxyDictList(t, "乌克兰 [0.6]", "俄罗斯 [0.6]", "美国D1", "新加坡D3", "香港GIA1")},
+		"two": {Proxies: proxyDictList(t, "德国GIA [2.5]", "美国GIA1 [2.5]", "OpenAI|DE")},
+	}
+	groups := c.buildProxyGroups(airports, collectAllProxies(airports), []string{"PROXY", "CHATBOT"})
+
+	var chatbot YamlStrDict
+	for _, g := range groups {
+		if g["name"] == "CHATBOT" {
+			chatbot = g
+		}
+	}
+	if chatbot == nil {
+		t.Fatal("no CHATBOT group")
+	}
+	if chatbot["type"] != "fallback" || chatbot["expected-status"] != "200" || chatbot["url"] != chatbotHealthCheckURL {
+		t.Fatalf("CHATBOT = %v, want a fallback probing %s for 200", chatbot, chatbotHealthCheckURL)
+	}
+	// Preferred AI regions (US/SG/JP + AI-labelled) first — premium before plain —
+	// then other oversea (premium before plain); HK stays out.
+	want := []string{"美国GIA1 [2.5]", "OpenAI|DE", "新加坡D3", "美国D1", "德国GIA [2.5]", "乌克兰 [0.6]", "俄罗斯 [0.6]"}
+	if got := chatbot["proxies"]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("CHATBOT proxies = %v, want %v", got, want)
+	}
+}
+
+func TestBuildProxyGroupsKeepsChatbotSelectWithoutChatbotOrganizer(t *testing.T) {
+	c := &Config{Organizer: []string{"us"}}
+	airports := map[string]*Airport{"one": {Proxies: proxyDictList(t, "美国D1")}}
+	for _, g := range c.buildProxyGroups(airports, collectAllProxies(airports), []string{"PROXY", "CHATBOT"}) {
+		if g["name"] == "CHATBOT" {
+			if g["type"] != "select" || g["proxies"].([]string)[0] != "PROXY" {
+				t.Fatalf("CHATBOT without chatbot organizer = %v, want select defaulting to PROXY", g)
+			}
+			return
+		}
+	}
+	t.Fatal("no CHATBOT group")
+}
+
 func proxyDictList(t *testing.T, names ...string) DictList {
 	t.Helper()
 	dicts := make([]YamlStrDict, 0, len(names))

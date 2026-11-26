@@ -617,9 +617,14 @@ func (c *Config) buildProxyGroups(airports map[string]*Airport, allProxies DictL
 	// each one's default (and whether DIRECT is offered at all).
 	instanceSelectGroups := []YamlStrDict{}
 	claudeNodes := c.claudeFallbackNodes(allProxies)
+	chatbotNodes := c.chatbotFallbackNodes(allProxies)
 	for _, _select := range append(allSelects, c.TopSelect...) {
 		if _select == claudeSelect && len(claudeNodes) > 0 {
-			instanceSelectGroups = append(instanceSelectGroups, makeFallbackGroup(_select, claudeNodes))
+			instanceSelectGroups = append(instanceSelectGroups, makeFallbackGroup(_select, claudeHealthCheckURL, claudeNodes))
+			continue
+		}
+		if _select == chatbotSelect && len(chatbotNodes) > 0 {
+			instanceSelectGroups = append(instanceSelectGroups, makeFallbackGroup(_select, chatbotHealthCheckURL, chatbotNodes))
 			continue
 		}
 		instanceSelectGroups = append(instanceSelectGroups, YamlStrDict{
@@ -671,14 +676,16 @@ const (
 // through it. 600s rather than the old 1800s because CLAUDE/CHATBOT are the
 // chains where a dead pick was most visible, for half an hour at a time.
 //
-// claude.ai is the exception to "probe the front page": its root answers every
-// non-browser client with a 403 Cloudflare challenge, from US exits as much as
-// blocked ones, so pinning 200 there marked every node dead and the url-test
-// silently degraded into "stick with whatever was picked first". No claude.ai
-// URL distinguishes a blocked region by status (the region block happens in
-// the app), so the probe can only prove "reaches claude.ai through
-// Cloudflare"; region is the claude organizer's job (US-only). robots.txt is
-// 200 for any client and under 1 KB.
+// claude.ai and chatgpt.com are exceptions to "probe the front page":
+//   - claude.ai's root answers every non-browser client with a 403 Cloudflare
+//     challenge, from US exits as much as blocked ones, so pinning 200 there
+//     marked every node dead. No claude.ai URL distinguishes a blocked region by
+//     status, so region is the claude organizer's job (US-only) and robots.txt
+//     (200 for any client, <1 KB) proves reachability.
+//   - chatgpt.com's root returns 200 (plus hundreds of KB of HTML) even to
+//     geo-blocked HK/RU exits. OpenAI's mobile server_status endpoint is 72 B,
+//     Cloudflare-cached, unchallenged for non-browser clients, and returns 403
+//     to blocked regions.
 var healthCheckOverrides = []struct {
 	suffix         string
 	url            string
@@ -686,7 +693,7 @@ var healthCheckOverrides = []struct {
 	expectedStatus string
 }{
 	{"-claude", claudeHealthCheckURL, 600, "200"},
-	{"-chatbot", "https://chatgpt.com", 600, "200"},
+	{"-chatbot", chatbotHealthCheckURL, 600, "200"},
 	{"-tw", "https://ani.gamer.com.tw", 600, "200"},
 }
 
@@ -723,24 +730,26 @@ func makeURLTestGroup(name string, proxies []string) YamlStrDict {
 }
 
 const (
-	claudeSelect         = "CLAUDE"
-	claudeHealthCheckURL = "https://claude.ai/robots.txt"
-	// claudeFallbackTimeout is the probe timeout, in ms, past which a CLAUDE
-	// node counts as dead. Healthy US exits answer in 0.6–1.2s; one that needs
-	// 3s per round trip makes claude.ai unusable even though it "works", so it
-	// should lose its place to the next node rather than be kept.
-	claudeFallbackTimeout = 3000
-	// claudeFallbackInterval is shorter than the url-test interval because a
-	// fallback only moves on a failed probe (or max-failed-times dial errors),
-	// so the probe is the only thing that notices a silently hanging node.
-	claudeFallbackInterval = 180
+	claudeSelect          = "CLAUDE"
+	chatbotSelect         = "CHATBOT"
+	claudeHealthCheckURL  = "https://claude.ai/robots.txt"
+	chatbotHealthCheckURL = "https://ios.chat.openai.com/public-api/mobile/server_status/v1"
+	// fallbackTimeout is the probe timeout, in ms, past which a CLAUDE/CHATBOT
+	// node counts as dead. Healthy US/JP/SG exits answer in 0.2–1.2s; one that
+	// needs 3s per round trip makes interactive AI sessions unusable even though
+	// it "works", so it should lose its place to the next node rather than be kept.
+	fallbackTimeout = 3000
+	// fallbackInterval is shorter than the url-test interval because a fallback
+	// only moves on a failed probe (or max-failed-times dial errors), so the
+	// probe is the only thing that notices a silently hanging node.
+	fallbackInterval = 180
 )
 
-// claudePremiumLine matches node names airports use for dedicated or premium
-// routes (CN2 GIA, IEPL/IPLC private lines). These are consistently the most
-// stable exits, so the CLAUDE fallback tries them first. Unanchored because
-// airports write them glued to digits and CJK ("美国GIA1", "IEPL专线").
-var claudePremiumLine = regexp.MustCompile(`(?i)(gia|iepl|iplc|专线|cn2)`)
+// premiumLine matches node names airports use for dedicated or premium routes
+// (CN2 GIA, IEPL/IPLC private lines). These are consistently the most stable
+// exits, so the AI fallbacks try them first. Unanchored because airports write
+// them glued to digits and CJK ("美国GIA1", "IEPL专线").
+var premiumLine = regexp.MustCompile(`(?i)(gia|iepl|iplc|专线|cn2)`)
 
 // claudeFallbackNodes returns the claude-organizer nodes across every airport,
 // premium lines first and then by name, or nil when the request did not ask
@@ -751,7 +760,7 @@ func (c *Config) claudeFallbackNodes(allProxies DictList) []string {
 	}
 	nodes := slices.Clone(OrganizeNodes(allProxies, DefaultNodeOrganizers)["claude"])
 	sort.SliceStable(nodes, func(i, j int) bool {
-		pi, pj := claudePremiumLine.MatchString(nodes[i]), claudePremiumLine.MatchString(nodes[j])
+		pi, pj := premiumLine.MatchString(nodes[i]), premiumLine.MatchString(nodes[j])
 		if pi != pj {
 			return pi
 		}
@@ -760,25 +769,56 @@ func (c *Config) claudeFallbackNodes(allProxies DictList) []string {
 	return nodes
 }
 
-// makeFallbackGroup builds CLAUDE as one flat fallback over concrete nodes.
+// isChatbotPreferredRegion matches the primary low-latency/full-support AI
+// regions (US, SG, JP) plus nodes explicitly advertising AI/ChatGPT unlocking.
+// Unlike claude (already US-only), the chatbot organizer takes every non-CN/HK/TW
+// node, and exotic or geo-blocked names ("乌克兰", "俄罗斯", "尼日利亚") sort ahead of
+// "新加坡"/"日本"/"美国" in UTF-8; tiering keeps a flat fallback on sensible exits first.
+func isChatbotPreferredRegion(name string) bool {
+	return US.MatchString(name) || SG.MatchString(name) || JP.MatchString(name) || CHATGPT.MatchString(name)
+}
+
+// chatbotFallbackNodes returns the chatbot-organizer nodes across every airport,
+// preferred AI regions first, then premium lines, then by name — or nil when
+// the request did not ask for the chatbot organizer (CHATBOT then stays a plain
+// select over PROXY).
+func (c *Config) chatbotFallbackNodes(allProxies DictList) []string {
+	if !slices.Contains(c.Organizer, "chatbot") {
+		return nil
+	}
+	nodes := slices.Clone(OrganizeNodes(allProxies, DefaultNodeOrganizers)["chatbot"])
+	sort.SliceStable(nodes, func(i, j int) bool {
+		ri, rj := isChatbotPreferredRegion(nodes[i]), isChatbotPreferredRegion(nodes[j])
+		if ri != rj {
+			return ri
+		}
+		pi, pj := premiumLine.MatchString(nodes[i]), premiumLine.MatchString(nodes[j])
+		if pi != pj {
+			return pi
+		}
+		return nodes[i] < nodes[j]
+	})
+	return nodes
+}
+
+// makeFallbackGroup builds an AI chain (CLAUDE or CHATBOT) as one flat fallback
+// over concrete nodes.
 //
-// It used to be a select over per-airport "*-claude" url-tests. That nesting
-// had two problems: every layer chose independently, so the dashboard's "now"
-// and the exit actually used could disagree, and a url-test re-ranks on every
-// probe, so claude.ai saw its exit IP change whenever two nodes' single-sample
-// latencies crossed. A fallback keeps the first node that passes the probe and
-// only moves when it fails — one stable exit, which is what a logged-in
-// claude.ai session wants. A node can still be pinned by hand through the
-// controller (mihomo honours manual selection on fallback groups).
-func makeFallbackGroup(name string, proxies []string) YamlStrDict {
+// Nesting a select over per-airport url-tests had two problems: every layer
+// chose independently, so the dashboard's "now" and the exit actually used
+// could disagree, and a url-test re-ranks on every probe, so stateful sessions
+// saw their exit IP change whenever two nodes' single-sample latencies crossed.
+// A fallback keeps the first node that passes the probe and only moves when it
+// fails — one stable exit, while still allowing manual pinning via controller.
+func makeFallbackGroup(name, probeURL string, proxies []string) YamlStrDict {
 	return YamlStrDict{
 		"name":             name,
 		"type":             "fallback",
 		"proxies":          proxies,
-		"url":              claudeHealthCheckURL,
+		"url":              probeURL,
 		"expected-status":  "200",
-		"interval":         claudeFallbackInterval,
-		"timeout":          claudeFallbackTimeout,
+		"interval":         fallbackInterval,
+		"timeout":          fallbackTimeout,
 		"lazy":             urlTestLazy,
 		"max-failed-times": urlTestMaxFailedTimes,
 	}

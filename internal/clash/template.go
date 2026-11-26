@@ -297,6 +297,10 @@ func DefaultTemplate() map[string]any {
 			"DOMAIN-SUFFIX,bard.google.com,CHATBOT",
 			"DOMAIN-SUFFIX,gemini.google,CHATBOT",
 			"DOMAIN-SUFFIX,gemini.google.com,CHATBOT",
+			// Antigravity / Gemini Code Assist backends (cloudcode-pa, daily-cloudcode-pa, ...)
+			// reject HK/CN exits with "User location is not supported".
+			"DOMAIN-KEYWORD,cloudcode-pa,CHATBOT",
+			"DOMAIN,aicode.googleapis.com,CHATBOT",
 			"DOMAIN-SUFFIX,ai.com,CHATBOT",
 			"DOMAIN-SUFFIX,algolia.net,CHATBOT",
 			"DOMAIN-SUFFIX,api.statsig.com,CHATBOT",
