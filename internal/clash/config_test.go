@@ -791,11 +791,38 @@ func TestBuildProxyGroupsMakesChatbotAFlatFallback(t *testing.T) {
 	if chatbot["type"] != "fallback" || chatbot["expected-status"] != "200" || chatbot["url"] != chatbotHealthCheckURL {
 		t.Fatalf("CHATBOT = %v, want a fallback probing %s for 200", chatbot, chatbotHealthCheckURL)
 	}
-	// Preferred AI regions (US/SG/JP + AI-labelled) first — premium before plain —
-	// then other oversea (premium before plain); HK stays out.
-	want := []string{"美国GIA1 [2.5]", "OpenAI|DE", "新加坡D3", "美国D1", "德国GIA [2.5]", "乌克兰 [0.6]", "俄罗斯 [0.6]"}
+	// US/JP + AI-labelled first (premium before plain), then SG, then other
+	// oversea (premium before plain); HK stays out.
+	want := []string{"美国GIA1 [2.5]", "OpenAI|DE", "美国D1", "新加坡D3", "德国GIA [2.5]", "乌克兰 [0.6]", "俄罗斯 [0.6]"}
 	if got := chatbot["proxies"]; !reflect.DeepEqual(got, want) {
 		t.Fatalf("CHATBOT proxies = %v, want %v", got, want)
+	}
+}
+
+func TestFallbackGroupsDeprioritizeXTLSVisionNodes(t *testing.T) {
+	c := &Config{Organizer: []string{"claude", "chatbot"}}
+	airports := map[string]*Airport{
+		"one": {Proxies: makeDictList(
+			YamlStrDict{"name": "美国GIA1 [2.5]", "type": "vless", "flow": "xtls-rprx-vision"},
+			YamlStrDict{"name": "美国三网4837 [2.5]", "type": "vless", "flow": "xtls-rprx-vision"},
+			YamlStrDict{"name": "美国D1", "type": "ss"},
+			YamlStrDict{"name": "新加坡D3", "type": "ss"},
+			YamlStrDict{"name": "日本边缘D1", "type": "ss"},
+		)},
+	}
+	groups := c.buildProxyGroups(airports, collectAllProxies(airports), []string{"PROXY", "CLAUDE", "CHATBOT"})
+
+	byName := map[string]YamlStrDict{}
+	for _, g := range groups {
+		byName[g["name"].(string)] = g
+	}
+	wantClaude := []string{"美国D1", "美国GIA1 [2.5]", "美国三网4837 [2.5]"}
+	if got := byName["CLAUDE"]["proxies"]; !reflect.DeepEqual(got, wantClaude) {
+		t.Fatalf("CLAUDE proxies = %v, want %v", got, wantClaude)
+	}
+	wantChatbot := []string{"日本边缘D1", "美国D1", "新加坡D3", "美国GIA1 [2.5]", "美国三网4837 [2.5]"}
+	if got := byName["CHATBOT"]["proxies"]; !reflect.DeepEqual(got, wantChatbot) {
+		t.Fatalf("CHATBOT proxies = %v, want %v", got, wantChatbot)
 	}
 }
 

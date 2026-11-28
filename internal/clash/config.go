@@ -751,15 +751,35 @@ const (
 // them glued to digits and CJK ("美国GIA1", "IEPL专线").
 var premiumLine = regexp.MustCompile(`(?i)(gia|iepl|iplc|专线|cn2)`)
 
+// isXTLSVision reports whether a proxy uses VLESS XTLS-Vision
+// (flow: xtls-rprx-vision). Vision splices inner TLS 1.3 records and has been
+// observed on Reality upstreams to pass tiny GET health checks (robots.txt,
+// 72-byte server_status) while resetting multiplexed HTTP/2 connections with
+// EOF once POST bodies reach ~500 B — breaking Claude and Cloud Code API calls
+// without ever tripping the fallback probe. Keep Vision nodes in the AI
+// fallbacks only as a last resort behind non-Vision nodes.
+func isXTLSVision(proxy YamlStrDict) bool {
+	if proxy == nil {
+		return false
+	}
+	flow, ok := proxy["flow"].(string)
+	return ok && strings.EqualFold(strings.TrimSpace(flow), "xtls-rprx-vision")
+}
+
 // claudeFallbackNodes returns the claude-organizer nodes across every airport,
-// premium lines first and then by name, or nil when the request did not ask
-// for the claude organizer (CLAUDE then stays a plain select over PROXY).
+// non-Vision first, then premium lines, then by name, or nil when the request
+// did not ask for the claude organizer (CLAUDE then stays a plain select over
+// PROXY).
 func (c *Config) claudeFallbackNodes(allProxies DictList) []string {
 	if !slices.Contains(c.Organizer, "claude") {
 		return nil
 	}
 	nodes := slices.Clone(OrganizeNodes(allProxies, DefaultNodeOrganizers)["claude"])
 	sort.SliceStable(nodes, func(i, j int) bool {
+		vi, vj := isXTLSVision(allProxies.Get(nodes[i])), isXTLSVision(allProxies.Get(nodes[j]))
+		if vi != vj {
+			return !vi
+		}
 		pi, pj := premiumLine.MatchString(nodes[i]), premiumLine.MatchString(nodes[j])
 		if pi != pj {
 			return pi
@@ -769,28 +789,42 @@ func (c *Config) claudeFallbackNodes(allProxies DictList) []string {
 	return nodes
 }
 
-// isChatbotPreferredRegion matches the primary low-latency/full-support AI
-// regions (US, SG, JP) plus nodes explicitly advertising AI/ChatGPT unlocking.
-// Unlike claude (already US-only), the chatbot organizer takes every non-CN/HK/TW
-// node, and exotic or geo-blocked names ("乌克兰", "俄罗斯", "尼日利亚") sort ahead of
-// "新加坡"/"日本"/"美国" in UTF-8; tiering keeps a flat fallback on sensible exits first.
-func isChatbotPreferredRegion(name string) bool {
-	return US.MatchString(name) || SG.MatchString(name) || JP.MatchString(name) || CHATGPT.MatchString(name)
+// chatbotRegionTier ranks oversea nodes for CHATBOT, which carries OpenAI as
+// well as Gemini / Antigravity Cloud Code:
+//   - tier 0: US, JP, or explicitly AI/ChatGPT-labelled nodes (clean GeoIP for
+//     both OpenAI and Google's stricter Cloud Code region check).
+//   - tier 1: SG (passes OpenAI, but airport SG broadcast IPs frequently trip
+//     Google's HTTP 400 "User location is not supported", and "新" otherwise
+//     sorts ahead of "日"/"美" in UTF-8).
+//   - tier 2: other non-CN/HK/TW exits ("乌克兰", "尼日利亚", …).
+func chatbotRegionTier(name string) int {
+	switch {
+	case US.MatchString(name) || JP.MatchString(name) || CHATGPT.MatchString(name):
+		return 0
+	case SG.MatchString(name):
+		return 1
+	default:
+		return 2
+	}
 }
 
 // chatbotFallbackNodes returns the chatbot-organizer nodes across every airport,
-// preferred AI regions first, then premium lines, then by name — or nil when
-// the request did not ask for the chatbot organizer (CHATBOT then stays a plain
-// select over PROXY).
+// non-Vision first, then by region tier (US/JP/AI before SG before other
+// oversea), then premium lines, then by name — or nil when the request did not
+// ask for the chatbot organizer (CHATBOT then stays a plain select over PROXY).
 func (c *Config) chatbotFallbackNodes(allProxies DictList) []string {
 	if !slices.Contains(c.Organizer, "chatbot") {
 		return nil
 	}
 	nodes := slices.Clone(OrganizeNodes(allProxies, DefaultNodeOrganizers)["chatbot"])
 	sort.SliceStable(nodes, func(i, j int) bool {
-		ri, rj := isChatbotPreferredRegion(nodes[i]), isChatbotPreferredRegion(nodes[j])
-		if ri != rj {
-			return ri
+		vi, vj := isXTLSVision(allProxies.Get(nodes[i])), isXTLSVision(allProxies.Get(nodes[j]))
+		if vi != vj {
+			return !vi
+		}
+		ti, tj := chatbotRegionTier(nodes[i]), chatbotRegionTier(nodes[j])
+		if ti != tj {
+			return ti < tj
 		}
 		pi, pj := premiumLine.MatchString(nodes[i]), premiumLine.MatchString(nodes[j])
 		if pi != pj {
