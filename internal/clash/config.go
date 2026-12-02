@@ -617,14 +617,9 @@ func (c *Config) buildProxyGroups(airports map[string]*Airport, allProxies DictL
 	// each one's default (and whether DIRECT is offered at all).
 	instanceSelectGroups := []YamlStrDict{}
 	claudeNodes := c.claudeFallbackNodes(allProxies)
-	chatbotNodes := c.chatbotFallbackNodes(allProxies)
 	for _, _select := range append(allSelects, c.TopSelect...) {
 		if _select == claudeSelect && len(claudeNodes) > 0 {
 			instanceSelectGroups = append(instanceSelectGroups, makeFallbackGroup(_select, claudeHealthCheckURL, claudeNodes))
-			continue
-		}
-		if _select == chatbotSelect && len(chatbotNodes) > 0 {
-			instanceSelectGroups = append(instanceSelectGroups, makeFallbackGroup(_select, chatbotHealthCheckURL, chatbotNodes))
 			continue
 		}
 		instanceSelectGroups = append(instanceSelectGroups, YamlStrDict{
@@ -789,61 +784,7 @@ func (c *Config) claudeFallbackNodes(allProxies DictList) []string {
 	return nodes
 }
 
-// chatbotRegionTier ranks oversea nodes for CHATBOT, which carries OpenAI as
-// well as Gemini / Antigravity Cloud Code:
-//   - tier 0: US, JP, or explicitly AI/ChatGPT-labelled nodes (clean GeoIP for
-//     both OpenAI and Google's stricter Cloud Code region check).
-//   - tier 1: SG (passes OpenAI, but airport SG broadcast IPs frequently trip
-//     Google's HTTP 400 "User location is not supported", and "新" otherwise
-//     sorts ahead of "日"/"美" in UTF-8).
-//   - tier 2: other non-CN/HK/TW exits ("乌克兰", "尼日利亚", …).
-func chatbotRegionTier(name string) int {
-	switch {
-	case US.MatchString(name) || JP.MatchString(name) || CHATGPT.MatchString(name):
-		return 0
-	case SG.MatchString(name):
-		return 1
-	default:
-		return 2
-	}
-}
-
-// chatbotFallbackNodes returns the chatbot-organizer nodes across every airport,
-// non-Vision first, then by region tier (US/JP/AI before SG before other
-// oversea), then premium lines, then by name — or nil when the request did not
-// ask for the chatbot organizer (CHATBOT then stays a plain select over PROXY).
-func (c *Config) chatbotFallbackNodes(allProxies DictList) []string {
-	if !slices.Contains(c.Organizer, "chatbot") {
-		return nil
-	}
-	nodes := slices.Clone(OrganizeNodes(allProxies, DefaultNodeOrganizers)["chatbot"])
-	sort.SliceStable(nodes, func(i, j int) bool {
-		vi, vj := isXTLSVision(allProxies.Get(nodes[i])), isXTLSVision(allProxies.Get(nodes[j]))
-		if vi != vj {
-			return !vi
-		}
-		ti, tj := chatbotRegionTier(nodes[i]), chatbotRegionTier(nodes[j])
-		if ti != tj {
-			return ti < tj
-		}
-		pi, pj := premiumLine.MatchString(nodes[i]), premiumLine.MatchString(nodes[j])
-		if pi != pj {
-			return pi
-		}
-		return nodes[i] < nodes[j]
-	})
-	return nodes
-}
-
-// makeFallbackGroup builds an AI chain (CLAUDE or CHATBOT) as one flat fallback
-// over concrete nodes.
-//
-// Nesting a select over per-airport url-tests had two problems: every layer
-// chose independently, so the dashboard's "now" and the exit actually used
-// could disagree, and a url-test re-ranks on every probe, so stateful sessions
-// saw their exit IP change whenever two nodes' single-sample latencies crossed.
-// A fallback keeps the first node that passes the probe and only moves when it
-// fails — one stable exit, while still allowing manual pinning via controller.
+// makeFallbackGroup builds CLAUDE as one flat fallback over concrete nodes.
 func makeFallbackGroup(name, probeURL string, proxies []string) YamlStrDict {
 	return YamlStrDict{
 		"name":             name,
@@ -884,6 +825,21 @@ func selectProxies(_select string, groupKeys []string) []string {
 		return []string{"DIRECT", "PROXY"}
 	case "UDP":
 		return []string{"PROXY", "DIRECT"}
+	case chatbotSelect:
+		var chatbotGroups, otherGroups []string
+		for _, k := range groupKeys {
+			if strings.HasSuffix(strings.ToLower(k), "-chatbot") {
+				chatbotGroups = append(chatbotGroups, k)
+			} else {
+				otherGroups = append(otherGroups, k)
+			}
+		}
+		if len(chatbotGroups) > 0 {
+			proxies := append(chatbotGroups, otherGroups...)
+			return append(proxies, "PROXY", "DIRECT")
+		}
+		proxies := append([]string{"PROXY"}, groupKeys...)
+		return append(proxies, "DIRECT")
 	default:
 		proxies := append([]string{"PROXY"}, groupKeys...)
 		return append(proxies, "DIRECT")

@@ -771,46 +771,77 @@ func TestChatbotHealthCheckAvoidsGeoBlindFrontPage(t *testing.T) {
 	}
 }
 
-func TestBuildProxyGroupsMakesChatbotAFlatFallback(t *testing.T) {
+func TestBuildProxyGroupsRoutesChatbotToURLTestGroup(t *testing.T) {
 	c := &Config{Organizer: []string{"us", "chatbot"}}
 	airports := map[string]*Airport{
 		"one": {Proxies: proxyDictList(t, "乌克兰 [0.6]", "俄罗斯 [0.6]", "美国D1", "新加坡D3", "香港GIA1")},
-		"two": {Proxies: proxyDictList(t, "德国GIA [2.5]", "美国GIA1 [2.5]", "OpenAI|DE")},
+		"two": {Proxies: proxyDictList(t, "德国GIA [2.5]", "日本边缘D1", "OpenAI|DE")},
 	}
 	groups := c.buildProxyGroups(airports, collectAllProxies(airports), []string{"PROXY", "CHATBOT"})
 
-	var chatbot YamlStrDict
+	byName := map[string]YamlStrDict{}
 	for _, g := range groups {
-		if g["name"] == "CHATBOT" {
-			chatbot = g
-		}
+		byName[g["name"].(string)] = g
 	}
+	chatbot := byName["CHATBOT"]
 	if chatbot == nil {
 		t.Fatal("no CHATBOT group")
 	}
-	if chatbot["type"] != "fallback" || chatbot["expected-status"] != "200" || chatbot["url"] != chatbotHealthCheckURL {
-		t.Fatalf("CHATBOT = %v, want a fallback probing %s for 200", chatbot, chatbotHealthCheckURL)
+	if chatbot["type"] != "select" {
+		t.Fatalf("CHATBOT = %v, want a select group", chatbot)
 	}
-	// US/JP + AI-labelled first (premium before plain), then SG, then other
-	// oversea (premium before plain); HK stays out.
-	want := []string{"美国GIA1 [2.5]", "OpenAI|DE", "美国D1", "新加坡D3", "德国GIA [2.5]", "乌克兰 [0.6]", "俄罗斯 [0.6]"}
-	if got := chatbot["proxies"]; !reflect.DeepEqual(got, want) {
-		t.Fatalf("CHATBOT proxies = %v, want %v", got, want)
+	gotSelect := chatbot["proxies"].([]string)
+	if len(gotSelect) < 3 || gotSelect[0] != "all-chatbot" || gotSelect[1] != "one-chatbot" || gotSelect[2] != "two-chatbot" {
+		t.Fatalf("CHATBOT proxies = %v, want chatbot url-test groups first", gotSelect)
+	}
+
+	allChatbot := byName["all-chatbot"]
+	if allChatbot == nil || allChatbot["type"] != "url-test" || allChatbot["expected-status"] != "200" || allChatbot["url"] != chatbotHealthCheckURL {
+		t.Fatalf("all-chatbot = %v, want url-test probing %s for 200", allChatbot, chatbotHealthCheckURL)
+	}
+	// HK, SG, RU, UA are excluded; remaining supported nodes are sorted.
+	wantChatbotNodes := []string{"OpenAI|DE", "德国GIA [2.5]", "日本边缘D1", "美国D1"}
+	if got := allChatbot["proxies"]; !reflect.DeepEqual(got, wantChatbotNodes) {
+		t.Fatalf("all-chatbot proxies = %v, want %v", got, wantChatbotNodes)
 	}
 }
 
-func TestFallbackGroupsDeprioritizeXTLSVisionNodes(t *testing.T) {
-	c := &Config{Organizer: []string{"claude", "chatbot"}}
+func TestBuildProxyGroupsSingleAirportChatbotDefaultsToAirportChatbot(t *testing.T) {
+	c := &Config{Organizer: []string{"us", "chatbot"}}
+	airports := map[string]*Airport{
+		"paoluz": {Proxies: makeDictList(
+			YamlStrDict{"name": "美国GIA1 [2.5]", "type": "vless", "flow": "xtls-rprx-vision"},
+			YamlStrDict{"name": "美国D1", "type": "ss"},
+			YamlStrDict{"name": "新加坡D3", "type": "ss"},
+			YamlStrDict{"name": "俄罗斯 [0.6]", "type": "anytls"},
+			YamlStrDict{"name": "日本边缘D1", "type": "ss"},
+		)},
+	}
+	groups := c.buildProxyGroups(airports, collectAllProxies(airports), []string{"PROXY", "CHATBOT"})
+
+	byName := map[string]YamlStrDict{}
+	for _, g := range groups {
+		byName[g["name"].(string)] = g
+	}
+	if got := byName["CHATBOT"]["proxies"].([]string)[0]; got != "paoluz-chatbot" {
+		t.Fatalf("CHATBOT default = %q, want paoluz-chatbot", got)
+	}
+	wantNodes := []string{"日本边缘D1", "美国D1"}
+	if got := byName["paoluz-chatbot"]["proxies"]; !reflect.DeepEqual(got, wantNodes) {
+		t.Fatalf("paoluz-chatbot proxies = %v, want %v", got, wantNodes)
+	}
+}
+
+func TestClaudeFallbackDeprioritizesXTLSVisionNodes(t *testing.T) {
+	c := &Config{Organizer: []string{"claude"}}
 	airports := map[string]*Airport{
 		"one": {Proxies: makeDictList(
 			YamlStrDict{"name": "美国GIA1 [2.5]", "type": "vless", "flow": "xtls-rprx-vision"},
 			YamlStrDict{"name": "美国三网4837 [2.5]", "type": "vless", "flow": "xtls-rprx-vision"},
 			YamlStrDict{"name": "美国D1", "type": "ss"},
-			YamlStrDict{"name": "新加坡D3", "type": "ss"},
-			YamlStrDict{"name": "日本边缘D1", "type": "ss"},
 		)},
 	}
-	groups := c.buildProxyGroups(airports, collectAllProxies(airports), []string{"PROXY", "CLAUDE", "CHATBOT"})
+	groups := c.buildProxyGroups(airports, collectAllProxies(airports), []string{"PROXY", "CLAUDE"})
 
 	byName := map[string]YamlStrDict{}
 	for _, g := range groups {
@@ -819,10 +850,6 @@ func TestFallbackGroupsDeprioritizeXTLSVisionNodes(t *testing.T) {
 	wantClaude := []string{"美国D1", "美国GIA1 [2.5]", "美国三网4837 [2.5]"}
 	if got := byName["CLAUDE"]["proxies"]; !reflect.DeepEqual(got, wantClaude) {
 		t.Fatalf("CLAUDE proxies = %v, want %v", got, wantClaude)
-	}
-	wantChatbot := []string{"日本边缘D1", "美国D1", "新加坡D3", "美国GIA1 [2.5]", "美国三网4837 [2.5]"}
-	if got := byName["CHATBOT"]["proxies"]; !reflect.DeepEqual(got, wantChatbot) {
-		t.Fatalf("CHATBOT proxies = %v, want %v", got, wantChatbot)
 	}
 }
 

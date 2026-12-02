@@ -15,6 +15,18 @@ var JP *regexp.Regexp = regexp.MustCompile(`(?i)(\b(jp|japan|tokyo|osaka)\b|🇯
 var CLAUDE *regexp.Regexp = regexp.MustCompile(`(?i)(\b(claude|anthropic)\b|克劳德)`)
 var CHATGPT *regexp.Regexp = regexp.MustCompile(`(?i)(\b(ai|gpt|chat ?gpt|openai|chat ?bot)\b|人工智能)`)
 
+// CHATBOT_BLOCKED matches regions blocked by OpenAI, Gemini, or Google Cloud
+// Code (Mainland China, HK, Macau, Taiwan, Russia/Belarus/Ukraine, and
+// sanctioned territories), plus Singapore whose airport broadcast IPs
+// routinely trip Cloud Code's HTTP 400 "User location is not supported".
+// Two-letter tokens that collide with common words or US state codes ("by",
+// "mo") are matched only by full name / CJK / flag.
+var CHATBOT_BLOCKED *regexp.Regexp = regexp.MustCompile(
+	`(?i)(\b(cn|china|hk|hong ?kong|macao|macau|tw|taiwan|sg|singapore|ru|rus|russia|moscow|belarus|minsk|ua|ukraine|kyiv|kiev|ir|iran|tehran|kp|dprk|north ?korea|syria|cuba|venezuela)\b|` +
+		`🇨🇳|🇭🇰|🇲🇴|🇹🇼|🇸🇬|🇷🇺|🇧🇾|🇺🇦|🇮🇷|🇰🇵|🇸🇾|🇨🇺|🇻🇪|` +
+		`中国|大陆|香港|澳门|澳門|台湾|台灣|新加坡|狮城|獅城|俄罗斯|俄国|莫斯科|圣彼得堡|白俄罗斯|白俄|明斯克|乌克兰|基辅|伊朗|朝鲜|叙利亚|古巴|委内瑞拉)`,
+)
+
 type NodeOrganizer struct {
 	name    string
 	matcher func(YamlStrDict) bool
@@ -28,7 +40,7 @@ var DefaultNodeOrganizers = []NodeOrganizer{
 	{name: "jp", matcher: isJP},
 	{name: "oversea", matcher: isOversea},
 	{name: "claude", matcher: claudeOk},
-	{name: "chatbot", matcher: isOversea},
+	{name: "chatbot", matcher: chatbotOk},
 	{name: "udp", matcher: supportUDP},
 }
 
@@ -93,6 +105,15 @@ func isJP(proxy YamlStrDict) bool {
 func claudeOk(proxy YamlStrDict) bool {
 	name, ok := proxyName(proxy)
 	return ok && (US.MatchString(name) || CLAUDE.MatchString(name))
+}
+
+// chatbotOk selects nodes safe for latency-ranked url-test AI groups (OpenAI,
+// Gemini, Antigravity Cloud Code): excludes geo-restricted / SG-broadcast
+// regions and VLESS XTLS-Vision proxies (which pass 72B GET probes with low
+// latency but reset multiplexed HTTP/2 POSTs >=500B with EOF).
+func chatbotOk(proxy YamlStrDict) bool {
+	name, ok := proxyName(proxy)
+	return ok && !CHATBOT_BLOCKED.MatchString(name) && !isXTLSVision(proxy)
 }
 
 func supportUDP(proxy YamlStrDict) bool {
