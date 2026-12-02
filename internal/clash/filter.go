@@ -108,12 +108,18 @@ func claudeOk(proxy YamlStrDict) bool {
 }
 
 // chatbotOk selects nodes safe for latency-ranked url-test AI groups (OpenAI,
-// Gemini, Antigravity Cloud Code): excludes geo-restricted / SG-broadcast
-// regions and VLESS XTLS-Vision proxies (which pass 72B GET probes with low
-// latency but reset multiplexed HTTP/2 POSTs >=500B with EOF).
+// Gemini, Antigravity Cloud Code). Unlabelled Japan/SEA airport exits win
+// url-test on RTT (150-350ms) yet are routinely mapped to CN by Google's
+// crowdsourced GeoIP ("Detected location: CN"), while OpenAI's Cloudflare
+// probe still sees JP and marks them alive. Require US geography or an
+// explicit AI/GPT/Claude unlock label, and still reject blocked regions and
+// VLESS XTLS-Vision proxies.
 func chatbotOk(proxy YamlStrDict) bool {
 	name, ok := proxyName(proxy)
-	return ok && !CHATBOT_BLOCKED.MatchString(name) && !isXTLSVision(proxy)
+	if !ok || CHATBOT_BLOCKED.MatchString(name) || isXTLSVision(proxy) {
+		return false
+	}
+	return US.MatchString(name) || CHATGPT.MatchString(name) || CLAUDE.MatchString(name)
 }
 
 func supportUDP(proxy YamlStrDict) bool {

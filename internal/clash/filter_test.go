@@ -83,15 +83,16 @@ func TestClaudeOrganizerTakesUSAndClaudeNodes(t *testing.T) {
 	}
 }
 
-// The chatbot group selects AI-compatible exits: excludes geo-restricted
-// regions (CN/HK/MO/TW, RU/BY/UA, sanctioned territories), SG (airport
-// broadcast IPs trip Google Cloud Code), and VLESS XTLS-Vision proxies.
-func TestChatbotOrganizerExcludesRestrictedRegionsAndVision(t *testing.T) {
+// The chatbot group selects exits that will not be mapped to CN by Google's
+// GeoIP while racing low-RTT Japan/SEA relays in url-test: US nodes and
+// explicitly AI/GPT/Claude-labelled nodes, minus geo-blocked/SG-broadcast
+// regions and VLESS XTLS-Vision proxies.
+func TestChatbotOrganizerSelectsUSAndAILabelledCleanExits(t *testing.T) {
 	matcher := organizerMatcher(t, "chatbot")
 
 	match := []string{
-		"JP-Tokyo-01", "US-01", "美国AI解锁", "Dubai-01", "印尼 [0.6]",
-		"韩国三网优化V6 [0.2]", "德国GIA [2.5]", "US-MO St. Louis", "Relay by AWS",
+		"US-01", "美国D1", "美国AI解锁", "US-MO St. Louis",
+		"JP|OpenAI解锁", "DE ChatGPT", "UK Claude/GPT",
 	}
 	for _, name := range match {
 		if !matcher(YamlStrDict{"name": name, "type": "ss"}) {
@@ -100,10 +101,12 @@ func TestChatbotOrganizerExcludesRestrictedRegionsAndVision(t *testing.T) {
 	}
 
 	noMatch := []string{
-		"香港 IEPL", "🇭🇰 HK-01", "澳门 01", "台湾 TW-02", "hong kong 02", "中国大陆",
-		"SG 新加坡", "新加坡D4", "🇸🇬 Lion City", "singapore-01",
-		"俄罗斯 [0.6]", "RU-Moscow-01", "🇷🇺 莫斯科", "白俄罗斯", "乌克兰 [0.6]", "UA-01",
-		"伊朗 [0.6]", "朝鲜", "古巴", "叙利亚", "委内瑞拉",
+		// Unlabelled non-US nodes (commonly CN-polluted in Google GeoIP on airports).
+		"日本边缘D2", "日本东京v6-移联优-6 [0.5]", "JP-Tokyo-01", "Dubai-01", "印尼 [0.6]", "韩国三网优化V6 [0.2]",
+		// Blocked / SG-broadcast regions, even if AI-labelled.
+		"香港 IEPL", "🇭🇰 HK-01", "香港AI解锁", "澳门 01", "台湾 TW-02", "中国大陆",
+		"SG 新加坡", "新加坡D4", "OpenAI|SG", "🇸🇬 Lion City",
+		"俄罗斯 [0.6]", "RU-GPT", "白俄罗斯", "乌克兰 [0.6]", "伊朗 [0.6]", "朝鲜",
 	}
 	for _, name := range noMatch {
 		if matcher(YamlStrDict{"name": name, "type": "ss"}) {

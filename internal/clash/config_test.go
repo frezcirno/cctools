@@ -799,8 +799,9 @@ func TestBuildProxyGroupsRoutesChatbotToURLTestGroup(t *testing.T) {
 	if allChatbot == nil || allChatbot["type"] != "url-test" || allChatbot["expected-status"] != "200" || allChatbot["url"] != chatbotHealthCheckURL {
 		t.Fatalf("all-chatbot = %v, want url-test probing %s for 200", allChatbot, chatbotHealthCheckURL)
 	}
-	// HK, SG, RU, UA are excluded; remaining supported nodes are sorted.
-	wantChatbotNodes := []string{"OpenAI|DE", "德国GIA [2.5]", "日本边缘D1", "美国D1"}
+	// Only US and explicitly AI-labelled non-blocked nodes enter chatbot url-test;
+	// unlabelled JP/DE and blocked HK/SG/RU/UA stay out.
+	wantChatbotNodes := []string{"OpenAI|DE", "美国D1"}
 	if got := allChatbot["proxies"]; !reflect.DeepEqual(got, wantChatbotNodes) {
 		t.Fatalf("all-chatbot proxies = %v, want %v", got, wantChatbotNodes)
 	}
@@ -812,9 +813,10 @@ func TestBuildProxyGroupsSingleAirportChatbotDefaultsToAirportChatbot(t *testing
 		"paoluz": {Proxies: makeDictList(
 			YamlStrDict{"name": "美国GIA1 [2.5]", "type": "vless", "flow": "xtls-rprx-vision"},
 			YamlStrDict{"name": "美国D1", "type": "ss"},
+			YamlStrDict{"name": "美国D2", "type": "ss"},
 			YamlStrDict{"name": "新加坡D3", "type": "ss"},
 			YamlStrDict{"name": "俄罗斯 [0.6]", "type": "anytls"},
-			YamlStrDict{"name": "日本边缘D1", "type": "ss"},
+			YamlStrDict{"name": "日本边缘D2", "type": "ss"},
 		)},
 	}
 	groups := c.buildProxyGroups(airports, collectAllProxies(airports), []string{"PROXY", "CHATBOT"})
@@ -826,7 +828,7 @@ func TestBuildProxyGroupsSingleAirportChatbotDefaultsToAirportChatbot(t *testing
 	if got := byName["CHATBOT"]["proxies"].([]string)[0]; got != "paoluz-chatbot" {
 		t.Fatalf("CHATBOT default = %q, want paoluz-chatbot", got)
 	}
-	wantNodes := []string{"日本边缘D1", "美国D1"}
+	wantNodes := []string{"美国D1", "美国D2"}
 	if got := byName["paoluz-chatbot"]["proxies"]; !reflect.DeepEqual(got, wantNodes) {
 		t.Fatalf("paoluz-chatbot proxies = %v, want %v", got, wantNodes)
 	}
